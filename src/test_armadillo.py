@@ -116,4 +116,21 @@ class Test(unittest.TestCase):
   self.assertEqual(stop.check(1800,1.),'early_stopping')
   self.assertEqual(Stopping(cfg['base']).check(40000,.2),'step_cap')
   self.assertEqual(pilot_choice(dict(E04={1:1.,2:2.},E08={1:2.,2:1.}),[1,2]),1)
+ def test_release_stays_closed(self):
+  from armadillo.trial import run,check_release
+  with self.assertRaises(RuntimeError):check_release(cfg)
+  with self.assertRaises(RuntimeError):run(cfg,None,None,None,'E04','S',41,.0003,None,None,None)
+  self.assertTrue(cfg['hold'])
+  self.assertEqual(cfg['crashtral']['loss'],WEIGHTS)
+  self.assertEqual(cfg['base']['cap'],40000)
+ def test_exact_gradient_reference(self):
+  x=torch.nn.Parameter(torch.tensor([[.2,1.,.4],[-.5,.7,.2]]))
+  ref=x.detach().clone();lr=.0003
+  opt=MuonFP32([x],lr=lr,weight_decay=.05,adjust_lr_fn='match_rms_adamw')
+  x.grad=torch.tensor([[2.,4.,1.],[.2,4.,9.]])
+  u=x.grad.clone();u/=u.norm()
+  for _ in range(5):
+   h=u@u.T;u=3.4445*u-4.775*h@u+2.0315*h@h@u
+  opt.step()
+  torch.testing.assert_close(x,ref*(1-lr*.05)-.2*math.sqrt(3)*lr*u)
 if __name__=='__main__':unittest.main(verbosity=2)
