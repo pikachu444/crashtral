@@ -381,6 +381,66 @@ class Verification(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             check_release({"hold": True})
 
+    def test_17_mixed(self):
+        """§3.1 and Table 5. Tri/quad shells, tet/hex solids and padded incidence."""
+        from armadillo.mixed import MixedMesh
+
+        mesh = self.mesh
+        config = dict(self.config, separate_solid=True)
+        cells = [
+            [0, 1, 5],
+            [0, 5, 4],
+            [16, 17, 19, 18],
+            [0, 1, 4, 16],
+            [1, 4, 5, 16],
+            [0, 1, 5, 4, 16, 17, 19, 18],
+            [20, 21, 23, 22],
+        ]
+        padded = torch.tensor([row + [-1] * (8 - len(row)) for row in cells])
+        solid = torch.tensor([False, False, False, True, True, True, False])
+        mixed = MixedMesh(
+            **{
+                **vars(mesh),
+                "part_id": torch.tensor([1, 1, 3, 5, 5, 6, 2]),
+                "shells": padded,
+                "solid": solid,
+                "material_id": torch.tensor([1, 1, 1, 1, 1, 1, 3]),
+                "thickness": torch.ones(7),
+            }
+        )
+        route = prepare(mixed, config)
+        self.assertEqual(route["element_patch"][3], route["element_patch"][4])
+        self.assertTrue((route["edge_pairs"] >= 0).all())
+        self.assertEqual(len(route["edge_pairs"]), 28)
+        self.assertEqual(valid_shells(mixed, None, config).sum(), 3)
+        self.assertEqual(body(mixed, config).sum(), 8)
+        element = features(mixed, route, config)[0]
+        self.assertEqual(element[0, 12:32].abs().sum(), 0.0)
+        self.assertTrue(element[0, :4].abs().sum() > 0)
+        sample = replace(
+            self.sample,
+            mesh=mixed,
+            targets=dict(
+                displacement=torch.zeros_like(mixed.coords),
+                von_mises=torch.zeros(7),
+                plastic_strain=torch.zeros(7),
+            ),
+        )
+        sample.targets["von_mises"][solid] = float("nan")
+        augmented, rotation = augment(sample, random.Random(4), "E04", config)
+        self.assertTrue(torch.equal(augmented.mesh.shells < 0, padded < 0))
+        model = Armadillo(config)
+        result = model(augmented, self.stats, route, rotation)
+        self.assertEqual(result["von_mises"][solid].abs().sum(), 0.0)
+        loss, _ = losses(augmented, result, self.stats, route, rotation)
+        loss.backward()
+        for layer in [
+            model.backbone.tokenizer.project,
+            model.backbone.solid_tokenizer.project,
+            model.decoder.solid_unpack,
+        ]:
+            self.assertTrue(layer.weight.grad.isfinite().all() and layer.weight.grad.abs().sum() > 0)
+
 
 if __name__ == "__main__":
     unittest.main()

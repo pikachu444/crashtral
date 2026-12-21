@@ -32,12 +32,19 @@ class Armadillo(nn.Module):
             {key: value.to(mesh.coords.device) for key, value in route.items()}, rotation
         )
         selected = route["shell_indices"]
+        kind = {}
+        if getattr(mesh, "solid", None) is not None:
+            kind["solid"] = mesh.solid[selected]
+            route["solid_patch"] = torch.zeros(
+                len(route["patch_part"]), dtype=torch.bool, device=selected.device
+            ).scatter_(0, route["element_patch"], kind["solid"])
         surface = replace(
             mesh,
             shells=mesh.shells[selected],
             part_id=mesh.part_id[selected],
             material_id=mesh.material_id[selected],
             thickness=mesh.thickness[selected],
+            **kind,
         )
         element, node, centers, host = features(surface, route, self.config)
         encoded = self.backbone(sample, element, host, route, metadata, rotation)
@@ -45,6 +52,8 @@ class Armadillo(nn.Module):
         prediction = self.decoder(surface, encoded, route, centers, node, scale)
         for field in ("von_mises", "plastic_strain"):
             values = prediction[field]
+            if kind:
+                values = values.masked_fill(kind["solid"], 0.0)
             prediction[field] = values.new_zeros(len(mesh.shells)).index_copy(0, selected, values)
         return prediction
 

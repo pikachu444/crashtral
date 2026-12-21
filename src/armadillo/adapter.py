@@ -5,14 +5,14 @@ import torch
 from torch.nn import functional as F
 from crashbench.data.schema import PARAM_SCALES
 from .objective import mean_index, unique_pairs
-from .fields import valid_shells
+from .fields import valid_elements
 from .geometry import routing
 
 
 def prepare(mesh, config):
     """Appendix A.2 and Eq. (9). Cache only topology, geometry and static masks."""
     route = routing(mesh, config)
-    route["edge_pairs"] = unique_pairs(mesh.shells[valid_shells(mesh, None, config)]).cpu()
+    route["edge_pairs"] = unique_pairs(mesh.shells[valid_elements(mesh, None, config)]).cpu()
     return route
 
 
@@ -55,6 +55,11 @@ def node_input_width(config):
 
 def features(mesh, route, config):
     """§3.2, Table 2. Return [E,F], [N,G], [E,3] and nodal host properties."""
+    if getattr(mesh, "solid", None) is not None:
+        from .mixed import mixed_features
+
+        element, node, centers, normals, nodal = mixed_features(mesh, route, config)
+        return element, node, centers, host_features(mesh.coords, nodal, normals, config)
     coords = mesh.coords
     shells = mesh.shells
     corners = coords[shells]
@@ -87,19 +92,23 @@ def features(mesh, route, config):
         ],
         1,
     )
-    # Table 2. Unknown materials retain missingness; no invented strength for a rigid link.
+    return element, node, centers, host_features(coords, nodal, normals, config)
+
+
+def host_features(coords, nodal, normals, config):
+    """Table 2. Unknown materials retain missingness without invented strength."""
     lookup = coords.new_full((config["material_classes"], 3), float("nan"))
     for material_id, values in config["host_material_GPa_GPa_kgmm3"].items():
         lookup[int(material_id)] = coords.new_tensor(values)
     values = lookup[nodal[:, 4:].argmax(1)]
-    return element, node, centers, dict(material=torch.cat([nodal[:, 3:4], values], 1), normal=normals)
+    return dict(material=torch.cat([nodal[:, 3:4], values], 1), normal=normals)
 
 
 def deformable_route(mesh, route, config):
     """Appendix B.1. Keep the tool for distance queries but exclude fixture and tool tokens."""
     if "shell_indices" in route:
         return route
-    indices = torch.where(valid_shells(mesh, None, config))[0].cpu()
+    indices = torch.where(valid_elements(mesh, None, config))[0].cpu()
     if not len(indices):
         raise ValueError("empty body")
     keep = route["element_patch"][indices].unique(sorted=True)

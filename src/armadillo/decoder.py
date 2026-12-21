@@ -66,7 +66,10 @@ class Decoder(nn.Module):
     def decode_elements(self, patches, joints, centers, route, solid=False):
         """§3.2. Project [P,D] to [P,K,C], gather [E,C] and add same-part LIIF reads."""
         project = self.solid_unpack if solid and self.solid_unpack is not None else self.unpack
-        tokens = project(patches).view(-1, self.config["element_width"])[route["slots"]]
+        unpacked = project(patches)
+        if "solid_patch" in route and self.solid_unpack is not None:
+            unpacked = torch.where(route["solid_patch"][:, None], self.solid_unpack(patches), unpacked)
+        tokens = unpacked.view(-1, self.config["element_width"])[route["slots"]]
         adjacent = route["neighbors"]
         positions = (centers[:, None] - route["patch_centers"][adjacent]) / route["patch_radius"][
             adjacent, None
@@ -78,6 +81,11 @@ class Decoder(nn.Module):
     def node_features(self, elements, connectivity, node):
         """§3.2. Average embeddings incident to each node, then add its own input."""
         copies = elements.repeat_interleave(connectivity.size(1), 0)
+        if connectivity.size(1) == 8:
+            keep = connectivity.flatten() >= 0
+            return mean_index(copies[keep], connectivity.flatten()[keep], len(node)) + self.node_input(
+                node
+            )
         return mean_index(copies, connectivity.flatten(), len(node)) + self.node_input(node)
 
     def forward(self, mesh, encoded, route, centers, node, scale):

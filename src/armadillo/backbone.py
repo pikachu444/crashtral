@@ -64,6 +64,10 @@ class Backbone(nn.Module):
         """Fig. 2 and Fig. 19. Produce [P,D], [parts,D] and optional [J,C] vectors."""
         encode = self.solid_tokenizer if solid and self.solid_tokenizer is not None else self.tokenizer
         patches = encode(element, route)
+        if "solid_patch" in route and self.solid_tokenizer is not None:
+            patches = torch.where(
+                route["solid_patch"][:, None], self.solid_tokenizer(element, route), patches
+            )
         state = self.embed_condition(conditioning(sample, self.config))
         condition = self.modulation(state).view(4, -1)
         joints = None

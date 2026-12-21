@@ -8,10 +8,17 @@ import torch
 def body(mesh, config):
     """Appendix A.1, Eq. (7). Node mask from deformable shell incidence, including E03 support exclusion."""
     ids = mesh.shells[mesh.material_id != config["rigid_material"]].flatten()
+    ids = ids[ids >= 0]
     return torch.zeros(len(mesh.coords), dtype=torch.bool, device=ids.device).scatter_(0, ids, True)
 
 
 def valid_shells(mesh, active, config):
+    """Appendix A.1. Keep VM and plastic supervision only on active deformable shells."""
+    valid = valid_elements(mesh, active, config)
+    return valid if getattr(mesh, "solid", None) is None else valid & ~mesh.solid
+
+
+def valid_elements(mesh, active, config):
     """Appendix A.1 element terms. The legacy exporter rejects trajectories with eroded shells."""
     good = mesh.material_id != config["rigid_material"]
     if active is None:
@@ -132,7 +139,13 @@ def transform_sample(sample, rotation):
     """Table 6. Transform mesh and polar displacement vectors; retain shell normal orientation."""
     shells = sample.mesh.shells
     if torch.linalg.det(rotation) < 0:
-        shells = shells[:, [0, 3, 2, 1]]
+        from .mixed import mirrored
+
+        shells = (
+            shells[:, [0, 3, 2, 1]]
+            if getattr(sample.mesh, "solid", None) is None
+            else mirrored(sample.mesh)
+        )
     mesh = replace(
         sample.mesh,
         coords=sample.mesh.coords @ rotation.T,

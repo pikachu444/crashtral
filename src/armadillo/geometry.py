@@ -242,11 +242,18 @@ def routing(mesh, config):
     shells = mesh.shells.cpu().numpy()
     part = mesh.part_id.cpu().numpy()
     members = mesh.pairs.cpu().numpy()
-    centers = coords[shells].mean(1)
+    if getattr(mesh, "solid", None) is None:
+        centers = coords[shells].mean(1)
+        graph = dual(coords, shells, part)
+        tool = shells[part == config["moving_part"]]
+    else:
+        from .mixed import geometry
+
+        centers, graph, tool = geometry(
+            coords, shells, part, mesh.solid.cpu().numpy(), config["moving_part"]
+        )
     capacity = config["patch_size"]
-    groups = patches(
-        dual(coords, shells, part), centers, capacity, config["pole_trials"], config["hilbert_bits"]
-    )
+    groups = patches(graph, centers, capacity, config["pole_trials"], config["hilbert_bits"])
     patch_count = len(groups)
     owner = np.empty(len(shells), int)
     slots = owner.copy()
@@ -260,10 +267,14 @@ def routing(mesh, config):
         if limit is not None and actual > limit:
             raise ValueError(f"{name} token capacity exceeded; refusing to truncate")
     patch_centers = np.stack([centers[chunk].mean(0) for chunk in groups])
-    part_centers = np.stack([coords[np.unique(shells[part == label])].mean(0) for label in labels])
+    part_centers = np.stack(
+        [coords[np.unique(shells[(part == label)[:, None] & (shells >= 0)])].mean(0) for label in labels]
+    )
     nodes, patch_index = np.unique(
         np.stack([shells.ravel(), np.repeat(owner, shells.shape[1])], 1), axis=0
     ).T
+    incidence = nodes >= 0
+    nodes, patch_index = nodes[incidence], patch_index[incidence]
     neighbors = np.full((len(shells), 1 + config["liif_neighbors"]), -1)
     neighbors[:, 0] = owner
     smooth = np.zeros((patch_count, patch_count))
@@ -301,7 +312,7 @@ def routing(mesh, config):
         local=local,
         nearest=nearest,
         present=present,
-        barrier=barrier_distance(coords, shells[part == config["moving_part"]]),
+        barrier=barrier_distance(coords, tool),
         patch_radius=radius(patch_index, coords[nodes] - patch_centers[patch_index], patch_count),
         part_radius=radius(
             part_owner[patch_index], coords[nodes] - part_centers[part_owner[patch_index]], len(labels)

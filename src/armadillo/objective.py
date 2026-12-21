@@ -2,7 +2,7 @@
 
 from itertools import combinations
 import torch
-from .fields import body, valid_shells
+from .fields import body, valid_shells, valid_elements
 
 
 def mean_index(values, index, count):
@@ -42,7 +42,7 @@ def unique_pairs(shells):
     """Appendix A.1 Eq. (9). Deduplicate unordered co-element pairs across faces, including diagonals."""
     combinations_per_shell = list(combinations(range(shells.shape[1]), 2))
     pairs = shells[:, combinations_per_shell].reshape(-1, 2).sort(1).values
-    return torch.unique(pairs[pairs[:, 0] != pairs[:, 1]], dim=0)
+    return torch.unique(pairs[(pairs[:, 0] >= 0) & (pairs[:, 0] != pairs[:, 1])], dim=0)
 
 
 def losses(sample, prediction, stats, route, transform=None, weights=None):
@@ -66,7 +66,7 @@ def losses(sample, prediction, stats, route, transform=None, weights=None):
     )
     pairs = route.get("edge_pairs") if active is None else None
     if pairs is None:
-        pairs = unique_pairs(mesh.shells[good])
+        pairs = unique_pairs(mesh.shells[valid_elements(mesh, active, config)])
     zero = error[nodes].sum() * 0.0
     terms["edge"] = (
         (error[pairs[:, 0]] - error[pairs[:, 1]]).square().sum(1).mean() if len(pairs) else zero
