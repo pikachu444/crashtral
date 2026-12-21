@@ -19,10 +19,37 @@ def groups(model):
  assert len(set(map(id,hidden+special+bias)))==sum(p.requires_grad for p in model.parameters())
  return hidden,special,bias
 
+class MuonFP32(torch.optim.Muon):
+ """Muon using FP32 Newton–Schulz iterations on ARM and non-BF16 GPUs."""
+ @torch.no_grad()
+ def step(self,closure=None):
+  if closure is not None:raise ValueError('no closures')
+  for group in self.param_groups:
+   lr=group['lr'];beta=group['momentum']
+   assert group['adjust_lr_fn']=='match_rms_adamw' and group['nesterov']
+   for w in group['params']:
+    if w.grad is None:continue
+    g=w.grad.float()
+    if g.ndim!=2:raise ValueError('Muon requires matrices')
+    state=self.state[w]
+    if 'momentum_buffer' not in state:state['momentum_buffer']=torch.zeros_like(g)
+    buf=state['momentum_buffer']
+    buf.mul_(beta).add_(g,alpha=1-beta)
+    z=(1-beta)*g+beta*buf
+    transpose=z.size(0)>z.size(1)
+    if transpose:z=z.T
+    z=z/z.norm().clamp_min(group['eps'])
+    a,b,c=group['ns_coefficients']
+    for _ in range(group['ns_steps']):
+     gram=z@z.T
+     z=a*z+(b*gram+c*(gram@gram))@z
+    w.mul_(1-lr*group['weight_decay'])
+    w.add_(z.T if transpose else z,alpha=-lr*.2*math.sqrt(max(w.shape)))
+
 def make_optim(model,lr,cfg):
  hidden,special,bias=groups(model)
  mu_lr=lr*cfg['crashtral']['muon_lr_fraction_of_peak'][model.size]
- mu=torch.optim.Muon(hidden,lr=mu_lr,momentum=.95,nesterov=True,ns_steps=5,weight_decay=.05,adjust_lr_fn='match_rms_adamw')
+ mu=MuonFP32(hidden,lr=mu_lr,momentum=.95,nesterov=True,ns_steps=5,weight_decay=.05,adjust_lr_fn='match_rms_adamw')
  adam=torch.optim.AdamW([dict(params=special,weight_decay=.05),dict(params=bias,weight_decay=0.)],
                         lr=lr,betas=(.9,.999))
  for op in (mu,adam):
