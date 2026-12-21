@@ -32,7 +32,12 @@ def conditioning(sample, config):
     time = sample.time.reshape(1)
     frequencies = math.pi * 2.0 ** torch.arange(1 - config["condition_bands"], 1, device=time.device)
     names = list(PARAM_SCALES)
-    indices = [names.index(name) for name in config["conditioning"]]
+    if config.get("design_vector", False):
+        if sample.params.shape != (len(config["conditioning"]),):
+            raise ValueError("design parameter count")
+        indices = list(range(len(config["conditioning"])))
+    else:
+        indices = [names.index(name) for name in config["conditioning"]]
     return torch.cat(
         [
             sample.params[indices],

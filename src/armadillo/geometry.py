@@ -312,7 +312,7 @@ def routing(mesh, config):
         local=local,
         nearest=nearest,
         present=present,
-        barrier=barrier_distance(coords, tool),
+        barrier=np.zeros(len(coords)) if config.get("static_solid") else barrier_distance(coords, tool),
         patch_radius=radius(patch_index, coords[nodes] - patch_centers[patch_index], patch_count),
         part_radius=radius(
             part_owner[patch_index], coords[nodes] - part_centers[part_owner[patch_index]], len(labels)
