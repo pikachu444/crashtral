@@ -72,6 +72,11 @@ def losses(sample, prediction, stats, route, transform=None, weights=None):
         (error[pairs[:, 0]] - error[pairs[:, 1]]).square().sum(1).mean() if len(pairs) else zero
     )
     for field in ("von_mises", "plastic_strain"):
+        if config.get("displacement_only"):
+            if weights[field] != 0 or field in sample.targets:
+                raise ValueError("unavailable shell fields cannot be supervised")
+            terms[field] = zero
+            continue
         terms[field] = (
             (prediction[field][good].float() - targets[field][good]).square().mean()
             if good.any()

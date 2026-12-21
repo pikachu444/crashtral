@@ -71,6 +71,8 @@ class Norm:
     def normalize(self, targets, time, transform=None):
         """Appendix A.1 Eq. (7). EPS transformation precedes standardization."""
         mean, scale = self.at(time, transform)
+        if self.config.get("displacement_only"):
+            return {"displacement": (targets["displacement"] - mean) / scale}
         return dict(
             displacement=(targets["displacement"] - mean) / scale,
             von_mises=(targets["von_mises"] - self.vm[0]) / self.vm[1],
@@ -83,6 +85,8 @@ class Norm:
     def physical(self, fields, time, transform=None):
         """Appendix A.1. Invert normalization for physical validation and output."""
         mean, scale = self.at(time, transform)
+        if self.config.get("displacement_only"):
+            return {"displacement": fields["displacement"] * scale + mean}
         return dict(
             displacement=fields["displacement"] * scale + mean,
             von_mises=fields["von_mises"] * self.vm[1] + self.vm[0],
