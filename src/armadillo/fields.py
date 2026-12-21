@@ -1,84 +1,157 @@
-"""Physical units mm, ms, GPa. Fit with training information only."""
-from dataclasses import dataclass,replace
-import torch
-def valid_shells(mesh,active=None):
- good=mesh.material_id!=3
- if active is None:return good
- if active.shape!=good.shape:raise ValueError('element activity shape')
- return good & active.bool()
-def body(mesh):
- ids=mesh.shells[valid_shells(mesh)].flatten()
- return torch.zeros(len(mesh.coords),dtype=torch.bool,device=ids.device).scatter_(0,ids,True)
+"""§3.1, Appendix A.1 Eqs. (7)–(9) and Appendix D Table 6. Physical-unit dataset adapter."""
 
-def ticks(ts):
- j=(ts*2).round().long()
- if ((ts-j*.5).abs()>.01).any(): raise ValueError('Non-standard time, supply the registered physical grid')
- return j
+import math
+from dataclasses import dataclass, replace
+import torch
+
+
+def body(mesh, config):
+    """Appendix A.1, Eq. (7). Node mask from deformable shell incidence, including E03 support exclusion."""
+    ids = mesh.shells[mesh.material_id != config["rigid_material"]].flatten()
+    return torch.zeros(len(mesh.coords), dtype=torch.bool, device=ids.device).scatter_(0, ids, True)
+
+
+def valid_shells(mesh, active, config):
+    """Appendix A.1 element terms. The legacy exporter rejects trajectories with eroded shells."""
+    good = mesh.material_id != config["rigid_material"]
+    if active is None:
+        return good
+    if active.shape[-1] != len(good):
+        raise ValueError("activity must be per element")
+    return good & active.eq(1)
+
+
+def regular_frames(times, config):
+    """Appendix A.1. Match the registered clock, excluding FE stop-window duplicates."""
+    spacing = config["grid_ms"]
+    ticks = (times / spacing).round().long()
+    mask = (ticks > 0) & ((times - spacing * ticks).abs() <= config["time_tolerance_ms"])
+    if len(ticks[mask].unique()) != mask.sum():
+        raise ValueError("duplicate physical query time")
+    return mask
+
 
 @dataclass
 class Norm:
- mu:torch.Tensor
- s:torch.Tensor
- vm:torch.Tensor
- eps:torch.Tensor
- def to(self,device):
-  return Norm(*(v.to(device) for v in vars(self).values()))
- def at(self,t,transform=None):
-  j=ticks(t).reshape(())
-  if j<0 or j>=len(self.s) or self.s[j]<=0:raise ValueError('Time outside training support')
-  mu=self.mu[j]
-  if transform is not None:mu=mu@transform.T
-  return mu,self.s[j]
- def normalize(self,y,t,transform=None):
-  mu,s=self.at(t,transform)
-  return dict(displacement=(y['displacement']-mu)/s,von_mises=(y['von_mises']-self.vm[0])/self.vm[1],
-              plastic_strain=(torch.asinh(y['plastic_strain']/.001)-self.eps[0])/self.eps[1])
- def physical(self,z,t,transform=None):
-  mu,s=self.at(t,transform)
-  return dict(displacement=z['displacement']*s+mu,von_mises=z['von_mises']*self.vm[1]+self.vm[0],
-              plastic_strain=.001*torch.sinh(z['plastic_strain']*self.eps[1]+self.eps[0]))
- @classmethod
- def fit(cls,data):
-  if data.split!='train' or not len(data):raise ValueError('training split required')
-  acc={};mom=torch.zeros(2,3,dtype=torch.double)
-  for i in range(len(data)):
-   q=data.sample(i,slice(None));t=q.time
-   ix=(t>0)&((t*2-(t*2).round()).abs()<.02)
-   ticks0=ticks(t[ix]);assert len(ticks0)==len(torch.unique(ticks0))
-   if not ix.any():raise ValueError('empty train trajectory')
-   u=q.targets['displacement'][ix][:,body(q.mesh)].double()
-   assert torch.isfinite(u).all()
-   for key,row in zip(ticks0.tolist(),u):
-    v=acc.setdefault(key,torch.zeros(5,dtype=torch.double))
-    v[0]+=len(row);v[1:4]+=row.sum(0);v[4]+=row.square().sum()
-   for n,f in enumerate(['von_mises','plastic_strain']):
-    z=q.targets[f][ix][:,valid_shells(q.mesh)]
-    if 'active' in q.targets:z=z[q.targets['active'][ix][:,valid_shells(q.mesh)].bool()]
-    z=z.double()
-    if n:z=torch.asinh(z/.001)
-    assert torch.isfinite(z).all()
-    mom[n]+=torch.stack([z.new_tensor(z.numel()),z.sum(),z.square().sum()])
-  mu=torch.zeros(max(acc)+1,3);scale=torch.zeros(len(mu))
-  for j,v in acc.items():
-   m=v[1:4]/v[0];mu[j]=m;scale[j]=((v[4]/v[0]-m.square().sum())/3).clamp_min(1.e-16).sqrt()
-  assert (mom[:,0]>0).all()
-  m=mom[:,1]/mom[:,0];std=(mom[:,2]/mom[:,0]-m.square()).clamp_min(1.e-16).sqrt()
-  return cls(mu,scale,*torch.stack([m,std],1).float())
+    """Appendix A.1. Mean [T,3], scalar displacement RMS [T], and two pooled (mean,std) pairs."""
 
-def transform_sample(q,rot):
- # Reflections reverse handedness. Preserve the physical orientation of each shell.
- sh=q.mesh.shells
- if torch.linalg.det(rot)<0:sh=sh[:,[0,3,2,1]]
- mesh=replace(q.mesh,coords=q.mesh.coords@rot.T,shells=sh,key=q.mesh.key+str(rot.tolist()))
- return replace(q,mesh=mesh,targets=dict(q.targets,displacement=q.targets['displacement']@rot.T))
+    mu: torch.Tensor
+    s: torch.Tensor
+    vm: torch.Tensor
+    eps: torch.Tensor
+    config: dict
 
-def augment(q,rng,sym_axis=None):
- # Rigid change of coordinates around the impact axis. No label interpolation.
- import math
- a=math.radians(rng.uniform(-2.,2.));c,s=math.cos(a),math.sin(a)
- r=q.time.new_tensor([[c,-s,0],[s,c,0],[0,0,1]])
- if sym_axis is not None and rng.random()<.5:
-  if sym_axis not in (0,1):raise ValueError('unsupported mirror')
-  r[:,sym_axis]*=-1
- return transform_sample(q,r),r
+    def to(self, device):
+        """Appendix A.1. Transfer only frozen training statistics."""
+        return Norm(*(tensor.to(device) for tensor in (self.mu, self.s, self.vm, self.eps)), self.config)
 
+    def at(self, time, transform=None):
+        """Appendix A.1. Interpolate nothing across unsupported timestamps."""
+        spacing = self.config["grid_ms"]
+        tick = (time / spacing).round().long().reshape(())
+        if (
+            abs(float(time) - float(tick) * spacing) > self.config["time_tolerance_ms"]
+            or tick < 0
+            or tick >= len(self.s)
+            or self.s[tick] <= 0
+        ):
+            raise ValueError("time outside training support")
+        mean = self.mu[tick]
+        if transform is not None:
+            mean = mean @ transform.T
+        return mean, self.s[tick]
+
+    def normalize(self, targets, time, transform=None):
+        """Appendix A.1 Eq. (7). EPS transformation precedes standardization."""
+        mean, scale = self.at(time, transform)
+        return dict(
+            displacement=(targets["displacement"] - mean) / scale,
+            von_mises=(targets["von_mises"] - self.vm[0]) / self.vm[1],
+            plastic_strain=(
+                torch.asinh(targets["plastic_strain"] / self.config["eps_scale"]) - self.eps[0]
+            )
+            / self.eps[1],
+        )
+
+    def physical(self, fields, time, transform=None):
+        """Appendix A.1. Invert normalization for physical validation and output."""
+        mean, scale = self.at(time, transform)
+        return dict(
+            displacement=fields["displacement"] * scale + mean,
+            von_mises=fields["von_mises"] * self.vm[1] + self.vm[0],
+            plastic_strain=self.config["eps_scale"]
+            * torch.sinh(fields["plastic_strain"] * self.eps[1] + self.eps[0]),
+        )
+
+    @classmethod
+    def fit(cls, data, config):
+        """Appendix A.1. Pool training trajectories by time. Withheld trajectories cannot enter."""
+        if data.split != "train" or not len(data):
+            raise ValueError("training split required")
+        sums = {}
+        moments = torch.zeros(2, 3, dtype=torch.double)
+        for index in range(len(data)):
+            sample = data.sample(index, slice(None))
+            keep = regular_frames(sample.time, config)
+            ticks = (sample.time[keep] / config["grid_ms"]).round().long()
+            nodes = body(sample.mesh, config)
+            values = sample.targets["displacement"][keep][:, nodes].double()
+            if not keep.any() or not torch.isfinite(values).all():
+                raise ValueError("bad displacement observations")
+            for tick, frame in zip(ticks.tolist(), values):
+                state = sums.setdefault(tick, torch.zeros(5, dtype=torch.double))
+                state[0] += len(frame)
+                state[1:4] += frame.sum(0)
+                state[4] += frame.square().sum()
+            active = valid_shells(sample.mesh, sample.targets.get("active"), config)
+            for row, field in enumerate(["von_mises", "plastic_strain"]):
+                observations = sample.targets[field][keep]
+                observed = observations[active[keep]] if active.ndim == 2 else observations[:, active]
+                observed = observed.double()
+                if row:
+                    observed = torch.asinh(observed / config["eps_scale"])
+                if not torch.isfinite(observed).all():
+                    raise ValueError("bad active elements")
+                moments[row] += torch.stack(
+                    (observed.new_tensor(observed.numel()), observed.sum(), observed.square().sum())
+                )
+        mean = torch.zeros(max(sums) + 1, 3)
+        scale = torch.zeros(len(mean))
+        for tick, state in sums.items():
+            center = state[1:4] / state[0]
+            mean[tick] = center
+            scale[tick] = ((state[4] / state[0] - center.square().sum()) / 3).clamp_min(1e-16).sqrt()
+        if (moments[:, 0] <= 0).any():
+            raise ValueError("no active elements")
+        field_mean = moments[:, 1] / moments[:, 0]
+        std = (moments[:, 2] / moments[:, 0] - field_mean.square()).clamp_min(1e-16).sqrt()
+        return cls(mean, scale, *torch.stack([field_mean, std], 1).float(), config)
+
+
+def transform_sample(sample, rotation):
+    """Table 6. Transform mesh and polar displacement vectors; retain shell normal orientation."""
+    shells = sample.mesh.shells
+    if torch.linalg.det(rotation) < 0:
+        shells = shells[:, [0, 3, 2, 1]]
+    mesh = replace(
+        sample.mesh,
+        coords=sample.mesh.coords @ rotation.T,
+        shells=shells,
+        key=sample.mesh.key + str(rotation.tolist()),
+    )
+    targets = dict(sample.targets, displacement=sample.targets["displacement"] @ rotation.T)
+    return replace(sample, mesh=mesh, targets=targets)
+
+
+def augment(sample, rng, example, config):
+    """Table 6. Reflection across the approved longitudinal plane, then yaw in the local FE frame."""
+    settings = config["augment"]
+    angle = math.radians(rng.uniform(-settings["yaw_degrees"], settings["yaw_degrees"]))
+    cosine, sine = math.cos(angle), math.sin(angle)
+    rotation = sample.time.new_tensor([[cosine, -sine, 0], [sine, cosine, 0], [0, 0, 1]])
+    axis = settings["mirror_axes"].get(example)
+    if axis is not None and rng.random() < settings["mirror_probability"]:
+        if axis not in (0, 1):
+            raise ValueError("unregistered mirror")
+        rotation[:, axis] *= -1
+    return transform_sample(sample, rotation), rotation
