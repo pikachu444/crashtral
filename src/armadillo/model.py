@@ -1,8 +1,9 @@
 """Crashtral §3.2, Appendix D Table 5 and transfer §5. Model assembly and backbone transfer."""
 
+from dataclasses import replace
 import torch
 from torch import nn
-from .adapter import prepare, transform_route, features
+from .adapter import prepare, transform_route, features, deformable_route
 from .backbone import Backbone
 from .decoder import Decoder
 
@@ -26,13 +27,26 @@ class Armadillo(nn.Module):
             if rotation is not None:
                 raise ValueError("augmented queries require canonical routes")
             route = prepare(mesh, self.config)
+        route = deformable_route(mesh, route, self.config)
         route = transform_route(
             {key: value.to(mesh.coords.device) for key, value in route.items()}, rotation
         )
-        element, node, centers, host = features(mesh, route, self.config)
+        selected = route["shell_indices"]
+        surface = replace(
+            mesh,
+            shells=mesh.shells[selected],
+            part_id=mesh.part_id[selected],
+            material_id=mesh.material_id[selected],
+            thickness=mesh.thickness[selected],
+        )
+        element, node, centers, host = features(surface, route, self.config)
         encoded = self.backbone(sample, element, host, route, metadata, rotation)
         _, scale = stats.at(sample.time, rotation)
-        return self.decoder(mesh, encoded, route, centers, node, scale)
+        prediction = self.decoder(surface, encoded, route, centers, node, scale)
+        for field in ("von_mises", "plastic_strain"):
+            values = prediction[field]
+            prediction[field] = values.new_zeros(len(mesh.shells)).index_copy(0, selected, values)
+        return prediction
 
     def save_transfer(self, path):
         """§5 transfer experiments. Local checkpoint format keeps only encoder/trunk state."""

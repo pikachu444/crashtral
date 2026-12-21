@@ -1,1 +1,1 @@
-"""Dynamic Crashtral-lite for post-audit validation only. No dispatch on import."""
+"""§3.1–3.3 and Appendices A, B, D. Armadillo only. No training on import."""

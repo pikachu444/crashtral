@@ -80,7 +80,7 @@ def features(mesh, route, config):
     normals = F.normalize(nodal[:, :3], dim=1)
     node = torch.cat(
         [
-            (coords - coords.mean(0)) / config["position_scale_mm"],
+            (coords - coords[torch.unique(shells)].mean(0)) / config["position_scale_mm"],
             route["barrier"][:, None] / config["position_scale_mm"],
             normals,
             nodal[:, 3:],
@@ -93,3 +93,43 @@ def features(mesh, route, config):
         lookup[int(material_id)] = coords.new_tensor(values)
     values = lookup[nodal[:, 4:].argmax(1)]
     return element, node, centers, dict(material=torch.cat([nodal[:, 3:4], values], 1), normal=normals)
+
+
+def deformable_route(mesh, route, config):
+    """Appendix B.1. Keep the tool for distance queries but exclude fixture and tool tokens."""
+    if "shell_indices" in route:
+        return route
+    indices = torch.where(valid_shells(mesh, None, config))[0].cpu()
+    if not len(indices):
+        raise ValueError("empty body")
+    keep = route["element_patch"][indices].unique(sorted=True)
+    member = torch.isin(route["node_patch"], keep)
+    part, part_ids = route["patch_part"][keep].unique(sorted=True, return_inverse=True)
+    remap = torch.full_like(route["patch_part"], -1)
+    remap[keep] = torch.arange(len(keep))
+    adjacent = remap[route["neighbors"][indices]]
+    if ((adjacent < 0) & (route["weights"][indices] > 0)).any():
+        raise ValueError("cross-part LIIF")
+    local = route["local"][:, keep]
+    if len(local) and not local.any(1).all():
+        raise ValueError("orphan connector after removing fixtures")
+    owner = remap[route["element_patch"][indices]]
+    return dict(
+        route,
+        shell_indices=indices,
+        element_patch=owner,
+        slots=owner * config["patch_size"] + route["slots"][indices] % config["patch_size"],
+        patch_part=part_ids,
+        patch_centers=route["patch_centers"][keep],
+        part_centers=route["part_centers"][part],
+        patch_radius=route["patch_radius"][keep],
+        part_radius=route["part_radius"][part],
+        nodes=route["nodes"][member],
+        node_patch=remap[route["node_patch"][member]],
+        neighbors=adjacent.clamp_min(0),
+        weights=route["weights"][indices],
+        smooth=route["smooth"][keep][:, keep],
+        local=local,
+        nearest=route["nearest"][indices],
+        present=route["present"][indices],
+    )

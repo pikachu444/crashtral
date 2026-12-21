@@ -1,136 +1,386 @@
-"""Unit and integration checks. Synthetic FE surfaces only."""
-from context import *
-import math,unittest,random
-import numpy as np
-from crashbench.data.schema import Mesh,Sample,PARAM_DIM
-from armadillo.fields import *
-from armadillo.geometry import routing,dual,connected_components
-from armadillo.model import Armadillo,rope,rotate,motion,features,connector_features
-from armadillo.objective import *
-from armadillo.optim import *
-torch.set_num_threads(1)
-cfg=rd(V/'conf/protocol_v3.json')
-def synthetic():
- xs=[];faces=[];part=[];node=[]
- for j,z,width in [(1,0.,4),(3,1.,2),(2,3.,2)]:
-  n=len(xs)
-  for y in range(width):
-   for x in range(width):xs.append([x*1.,y*1.,z]);node.append(j)
-  for y in range(width-1):
-   for x in range(width-1):
-    a=n+y*width+x;faces.append([a,a+1,a+1+width,a+width]);part.append(j)
- v=torch.tensor(xs);f=torch.tensor(faces);p=torch.tensor(part);idx=torch.tensor([[0,16],[5,19]])
- m=Mesh(v,f,p,torch.ones(len(f)),torch.tensor(node),torch.where(p==2,3,1),idx,torch.tensor(node)[idx],'dummy')
- q=Sample(m,torch.zeros(PARAM_DIM),torch.tensor(.5),dict(displacement=torch.zeros_like(v),von_mises=torch.zeros(len(f)),plastic_strain=torch.zeros(len(f))))
- st=Norm(torch.zeros(2,3),torch.ones(2),torch.tensor([0.,1.]),torch.tensor([0.,1.]))
- return q,st,routing(m,3)
+"""Executable checks of §3.2–3.3, Appendices A–B, and Tables 5 and 6. No real test split."""
 
-class Test(unittest.TestCase):
- def setUp(self):
-  torch.manual_seed(7);self.q,self.st,self.r=synthetic();self.m=self.q.mesh
- def test_geodesic_hilbert_contiguity_cardinality_and_route(self):
-  r=self.r;v=self.m;g=dual(v.coords.numpy(),v.shells.numpy(),v.part_id.numpy())
-  self.assertAlmostEqual(float(g[0,1]),1.)
-  for p in r['pe'].unique():
-   ids=(r['pe']==p).nonzero().flatten()
-   self.assertLessEqual(len(ids),3);self.assertEqual(connected_components(g[ids.numpy()][:,ids.numpy()])[0],1)
-   self.assertEqual(v.part_id[ids].unique().numel(),1)
-  self.assertEqual(len(torch.unique(r['slots'])),len(v.shells))
-  self.assertTrue(all(torch.equal(r[k],t) for k,t in routing(v,3).items()))
-  self.assertTrue((r['neighbors'][:,0]==r['pe']).all())
-  pp=r['pp'];self.assertTrue(((pp[r['neighbors']]==pp[r['pe']][:,None])|(r['weights']==0)).all())
-  torch.testing.assert_close(r['weights'].sum(1),torch.ones(len(v.shells)))
-  self.assertTrue((r['smooth'][pp[:,None]!=pp[None,:]]==0).all())
-  torch.testing.assert_close(r['smooth'].sum(1),torch.ones(len(pp)))
- def test_tool_distance_to_face_not_vertex(self):
-  from armadillo.geometry import barrier_distance
-  x=np.array([[0.,0.,0.],[2.,0.,0.],[2.,2.,0.],[0.,2.,0.],[1.,1.,3.],[3.,1.,0.]])
-  np.testing.assert_allclose(barrier_distance(x,np.array([[0,1,2,3]])),[0,0,0,0,3,1])
-  ef,nf,c=features(self.m,self.r);self.assertEqual(ef.shape[-1],27)
-  self.assertTrue(torch.allclose(ef[:,-4:]*100,self.r['barrier'][self.m.shells]))
- def test_5_terms_inactive_and_rigid_masks(self):
-  q=self.q;y=q.targets;mask=torch.zeros_like(self.m.part_id,dtype=torch.bool);mask[0]=mask[-1]=True
-  y['active']=mask
-  y['plastic_strain'][0]=.001*math.sinh(1.)
-  p=dict(displacement=y['displacement'].clone(),residual=torch.ones_like(y['displacement']),von_mises=torch.full_like(y['von_mises'],99.),plastic_strain=torch.full_like(y['plastic_strain'],99.))
-  p['displacement'][0,0]=1;p['displacement'][-1]=999;p['von_mises'][0]=2;p['plastic_strain'][0]=4
-  val,t=losses(q,p,self.st,self.r)
-  self.assertEqual(len(unique_pairs(self.m.shells[:1])),6)
-  for k,expected in dict(disp=1/60,res=1,edge=.5,vm=4,ps=9).items():self.assertAlmostEqual(float(t[k]),expected,places=5)
-  self.assertAlmostEqual(float(val),1/60+1+15+.036*4+.054*9,places=5)
-  mask.zero_();_,t=losses(q,p,self.st,self.r)
-  self.assertTrue(all(t[k]==0 for k in ['vm','ps','edge']))
- def test_kabsch_compose_off_center(self):
-  x=self.m.coords
-  r=torch.tensor([[0.,-1,0],[1,0,0],[0,0,1]])
-  u=x@r.T-x+torch.tensor([4.,2.,-1.])
-  torch.testing.assert_close(fitted(x,u,self.r),u,atol=1.e-5,rtol=1.e-6)
-  a=torch.randn(6,3);b=torch.randn(6,3)
-  torch.testing.assert_close(rotate(a,b,torch.tensor(1.),torch.ones(6)).norm(dim=1),a.norm(dim=1))
-  torch.testing.assert_close(100*rotate(a,b,torch.tensor(1.),torch.ones(6)),rotate(100*a,b,torch.tensor(100.),100*torch.ones(6)),atol=2.e-4,rtol=1.e-5)
- def test_stats_inverse_time_and_symmetry(self):
-  q=self.q;q.targets['displacement'][:,2]=torch.arange(len(self.m.coords))
-  q.targets['plastic_strain'].fill_(.035)
-  class Toy:
-   split='train'
-   def __len__(self):return 1
-   def sample(self,i,j):
-    return replace(q,time=torch.tensor([.5,1.]),targets={k:torch.stack([v,v*3])for k,v in q.targets.items()})
-  st=Norm.fit(Toy());self.assertAlmostEqual(float(st.s[2]/st.s[1]),3.,places=5)
-  z=st.physical(st.normalize(q.targets,q.time),q.time)
-  for k in z:torch.testing.assert_close(z[k],q.targets[k])
-  toy=Toy();toy.split='val'
-  with self.assertRaises(ValueError):Norm.fit(toy)
-  qq,r=augment(q,random.Random(4),1);self.assertLess(torch.det(r),0.)
-  torch.testing.assert_close(qq.targets['displacement'],q.targets['displacement']@r.T)
-  torch.testing.assert_close(transform_sample(qq,r.T).mesh.coords,q.mesh.coords)
- def test_rope_translation_invariance_and_joint_geometry(self):
-  q=torch.randn(2,4,32);k=torch.randn_like(q);p=torch.randn(4,3)
-  def logits(x):return rope(q,x)@rope(k,x).transpose(-1,-2)
-  torch.testing.assert_close(logits(p),logits(p+5),atol=3.e-5,rtol=1.e-5)
-  self.assertTrue(self.r['local'].any(1).all())
-  far=self.m.coords.clone();far[-4:]+=70;f=routing(replace(self.m,coords=far),3)
-  self.assertFalse(f['present'][-1].any())
-  self.assertTrue(self.r['present'][0].all())
-  _,nf,_=features(self.m,self.r)
-  a=connector_features(self.m,nf);b=connector_features(self.m,nf,torch.tensor([2,3]),torch.ones(2,2))
-  self.assertEqual(a.shape,(2,33));self.assertTrue((a[:,-2:]==0).all()and (b[:,-2:]==1).all())
- def test_trunk_readout_gradients_optimizer_clip(self):
-  q=self.q;model=Armadillo('S',3);pred=model(q,self.st,self.r)
-  torch.testing.assert_close(pred['displacement'],pred['rigid']+pred['u_quad']+.1*pred['h'])
-  loss,_=losses(q,pred,self.st,self.r);loss.backward()
-  for key in ['enc','pack','conn','exchange.0.query','exchange.1.read','layers.0.1','unpack','liif','element','near','h','quad','rigid']:
-   self.assertGreater(sum(p.grad.abs().sum().item() for n,p in model.named_parameters()if n.startswith(key) and p.grad is not None),0.,key)
-  opts=make_optim(model,.0003,cfg)
-  self.assertIsInstance(opts[0],torch.optim.Muon);self.assertIsInstance(opts[1],torch.optim.AdamW)
-  snapshot=model.layers[0][0].qkv.weight.detach().clone()
-  self.assertTrue(math.isfinite(update(model,opts,1,1600)))
-  self.assertFalse(torch.equal(snapshot,model.layers[0][0].qkv.weight))
-  self.assertTrue(all(torch.isfinite(p).all()for p in model.parameters()))
- def test_schedule_locks_and_stopping(self):
-  for cap in [1600,40000]:
-   for step,rate in [(1,.01),(30,1.),(cap//2,1.),(cap,.1)]:self.assertAlmostEqual(multiplier(step,cap),rate)
-  stop=Stopping(cfg['base'])
-  self.assertIsNone(stop.check(30,.1));self.assertEqual(stop.stale,0)
-  for i in range(200,1800,200):self.assertIsNone(stop.check(i,1.))
-  self.assertEqual(stop.check(1800,1.),'early_stopping')
-  self.assertEqual(Stopping(cfg['base']).check(40000,.2),'step_cap')
-  self.assertEqual(pilot_choice(dict(E04={1:1.,2:2.},E08={1:2.,2:1.}),[1,2]),1)
- def test_release_stays_closed(self):
-  from armadillo.trial import run,check_release
-  with self.assertRaises(RuntimeError):check_release(cfg)
-  with self.assertRaises(RuntimeError):run(cfg,None,None,None,'E04','S',41,.0003,None,None,None)
-  self.assertTrue(cfg['hold'])
-  self.assertEqual(cfg['crashtral']['loss'],WEIGHTS)
-  self.assertEqual(cfg['base']['cap'],40000)
- def test_exact_gradient_reference(self):
-  x=torch.nn.Parameter(torch.tensor([[.2,1.,.4],[-.5,.7,.2]]))
-  ref=x.detach().clone();lr=.0003
-  opt=MuonFP32([x],lr=lr,weight_decay=.05,adjust_lr_fn='match_rms_adamw')
-  x.grad=torch.tensor([[2.,4.,1.],[.2,4.,9.]])
-  u=x.grad.clone();u/=u.norm()
-  for _ in range(5):
-   h=u@u.T;u=3.4445*u-4.775*h@u+2.0315*h@h@u
-  opt.step()
-  torch.testing.assert_close(x,ref*(1-lr*.05)-.2*math.sqrt(3)*lr*u)
-if __name__=='__main__':unittest.main(verbosity=2)
+import random
+import tempfile
+import unittest
+from pathlib import Path
+from dataclasses import replace
+import numpy as np
+import torch
+from scipy.sparse.csgraph import connected_components
+from crashbench.data.schema import Mesh, Sample, PARAM_DIM
+from armadillo.config import load
+from armadillo.geometry import dual, connector_map
+from armadillo.adapter import prepare, features, deformable_route
+from armadillo.fields import Norm, body, valid_shells, augment, regular_frames
+from armadillo.model import Armadillo
+from armadillo.attention import rotary
+from armadillo.decoder import rotate, motion
+from armadillo.connectors import connector_inputs
+from armadillo.objective import losses, fitted, unique_pairs
+from armadillo.optim import groups, make_optim, multiplier
+from armadillo.trial import check_release, validate, step_batch
+
+torch.set_num_threads(1)
+
+
+def synthetic(config):
+    """Appendix A.2 and Fig. 19. Two separated sheets, two rigid links and one rigid tool."""
+    points, faces, parts, node_parts = [], [], [], []
+    for label, height, count in [(1, 0.0, 4), (3, 1.0, 2), (2, 3.0, 2)]:
+        offset = len(points)
+        for row in range(count):
+            for column in range(count):
+                points.append([float(column), float(row), height])
+                node_parts.append(label)
+        for row in range(count - 1):
+            for column in range(count - 1):
+                first = offset + row * count + column
+                faces.append([first, first + 1, first + 1 + count, first + count])
+                parts.append(label)
+    positions = torch.tensor(points)
+    labels = torch.tensor(parts)
+    members = torch.tensor([[0, 16], [5, 19]])
+    material = torch.where(labels == 2, 3, 1)
+    mesh = Mesh(
+        positions,
+        torch.tensor(faces),
+        labels,
+        torch.ones(len(faces)),
+        torch.tensor(node_parts),
+        material,
+        members,
+        torch.tensor(node_parts)[members],
+        "synthetic",
+    )
+    targets = dict(
+        displacement=torch.zeros_like(positions),
+        von_mises=torch.zeros(len(faces)),
+        plastic_strain=torch.zeros(len(faces)),
+    )
+    sample = Sample(mesh, torch.zeros(PARAM_DIM), torch.tensor(0.5), targets)
+    norm = Norm(
+        torch.zeros(3, 3), torch.ones(3), torch.tensor([0.0, 1.0]), torch.tensor([0.0, 1.0]), config
+    )
+    return sample, norm, prepare(mesh, config)
+
+
+class Verification(unittest.TestCase):
+    """§3.2–3.3. Small shapes allow testing even the CPU backward path."""
+
+    def setUp(self):
+        """Table 5. Deliberately change all major dimensions through the resolved settings."""
+        torch.manual_seed(7)
+        self.config = dict(
+            load(),
+            width=48,
+            heads=3,
+            head_width=16,
+            depth=3,
+            exchange_after=1,
+            part_depth=2,
+            part_ff=64,
+            ff=80,
+            patch_size=3,
+            element_width=17,
+            connector_width=48,
+            connector_heads=3,
+        )
+        self.sample, self.stats, self.route = synthetic(self.config)
+        self.mesh = self.sample.mesh
+        self.model = Armadillo(self.config)
+
+    def test_01_presets(self):
+        """Table 5. Published columns and rounded totals, computed entirely on meta."""
+        with torch.device("meta"):
+            for name, width, layers, heads, channels, separate, millions in [
+                ("paper-S", 256, 12, 4, 128, False, 29),
+                ("paper-M", 1024, 11, 16, 256, True, 358),
+                ("lite-5M", 160, 5, 5, 56, False, 5),
+                ("lite-29M", 352, 10, 11, 64, False, 29),
+            ]:
+                config = load(name)
+                model = Armadillo(config)
+                self.assertEqual(
+                    tuple(
+                        config[k] for k in ("width", "depth", "heads", "element_width", "separate_solid")
+                    ),
+                    (width, layers, heads, channels, separate),
+                )
+                total = sum(p.numel() for p in model.parameters())
+                trunk = sum(p.numel() for p in model.backbone.trunk.parameters())
+                self.assertEqual(round(total / 1e6), millions)
+                if name.startswith("paper"):
+                    self.assertEqual(
+                        [
+                            config[k]
+                            for k in (
+                                "head_width",
+                                "part_depth",
+                                "patch_size",
+                                "exchange_after",
+                                "checkpointing",
+                            )
+                        ],
+                        [64, 5, 128, 6, False],
+                    )
+                    self.assertAlmostEqual(trunk / 1e6, config["reported_trunk_m"], delta=0.15)
+                print(name, total, trunk)
+
+    def test_02_geodesic(self):
+        """Algorithm 1. Contiguity, K, deterministic ordering and midpoint cost."""
+        graph = dual(self.mesh.coords.numpy(), self.mesh.shells.numpy(), self.mesh.part_id.numpy())
+        self.assertAlmostEqual(graph[0, 1], 1.0)
+        owner = self.route["element_patch"]
+        for patch in owner.unique():
+            ids = torch.where(owner == patch)[0].numpy()
+            self.assertLessEqual(len(ids), 3)
+            self.assertEqual(connected_components(graph[ids][:, ids], directed=False)[0], 1)
+            self.assertEqual(self.mesh.part_id[ids].unique().numel(), 1)
+        self.assertEqual(len(self.route["slots"].unique()), len(owner))
+        torch.testing.assert_close(prepare(self.mesh, self.config)["slots"], self.route["slots"])
+        with self.assertRaises(ValueError):
+            prepare(self.mesh, dict(self.config, patch_token_limit=1))
+
+    def test_03_features(self):
+        """§3.2. Four different finite corner distances, ordered projection and same-part LIIF."""
+        feature, _, _, _ = features(self.mesh, self.route, self.config)
+        torch.testing.assert_close(feature[:, 3:16:4] * 100, self.route["barrier"][self.mesh.shells])
+        self.assertAlmostEqual(float(self.route["barrier"][0]), 3.0)
+        self.assertAlmostEqual(float(self.route["barrier"][3]), 13**0.5, places=5)
+        neighbor = self.route["neighbors"]
+        self.assertEqual(neighbor.size(1), 4)
+        mask = self.route["weights"] > 0
+        parts = self.route["patch_part"][neighbor]
+        self.assertTrue((parts == parts[:, :1])[mask].all())
+        torch.testing.assert_close(self.route["weights"].sum(1), torch.ones(len(feature)))
+        tokenizer = self.model.backbone.tokenizer
+        slots = torch.zeros(len(self.route["patch_part"]) * 3, 17)
+        slots[self.route["slots"]] = tokenizer.embed(feature)
+        torch.testing.assert_close(tokenizer(feature, self.route), tokenizer.project(slots.view(-1, 51)))
+
+    def test_04_normalization(self):
+        """Appendix A.1. Time-varying statistics, asinh, inverse, and invalid clock."""
+        self.stats.mu[1] = torch.tensor([1.0, -2.0, 3.0])
+        self.stats.s[1] = 3
+        targets = self.sample.targets
+        targets["plastic_strain"][0] = 0.001
+        encoded = self.stats.normalize(targets, self.sample.time)
+        self.assertAlmostEqual(float(encoded["plastic_strain"][0]), np.arcsinh(1), 6)
+        torch.testing.assert_close(encoded["displacement"][0], -self.stats.mu[1] / 3)
+        torch.testing.assert_close(self.stats.physical(encoded, self.sample.time), targets)
+        self.assertEqual(
+            regular_frames(torch.tensor([0.0, 0.5, 1.0, 1.11]), self.config).tolist(),
+            [False, True, True, False],
+        )
+        with self.assertRaises(ValueError):
+            self.stats.at(torch.tensor(0.14))
+
+    def test_05_five_terms(self):
+        """Eqs. (7)–(9). One corner error, two diagonals, inactive and rigid outliers."""
+        active = torch.zeros(len(self.mesh.shells))
+        active[0] = active[-1] = 1
+        self.sample.targets["active"] = active
+        prediction = {key: torch.zeros_like(value) for key, value in self.sample.targets.items()}
+        prediction["residual"] = torch.ones_like(self.mesh.coords)
+        prediction["displacement"][0, 0] = 1.0
+        prediction["displacement"][-1] = 1e5
+        prediction["von_mises"].fill_(1e6)
+        prediction["plastic_strain"].fill_(1e6)
+        prediction["von_mises"][0] = 2.0
+        prediction["plastic_strain"][0] = 3.0
+        self.assertEqual(len(unique_pairs(self.mesh.shells[:2])), 11)
+        value, terms = losses(self.sample, prediction, self.stats, self.route)
+        expected = dict(displacement=1 / 60, residual=1.0, edge=0.5, von_mises=4.0, plastic_strain=9.0)
+        for key, result in expected.items():
+            self.assertAlmostEqual(float(terms[key]), result, 6)
+        self.assertAlmostEqual(float(value), 1 / 60 + 1 + 15 + 0.036 * 4 + 0.054 * 9, 5)
+        active.zero_()
+        _, empty = losses(self.sample, prediction, self.stats, self.route)
+        self.assertTrue(
+            all(float(empty[field]) == 0 for field in ("edge", "von_mises", "plastic_strain"))
+        )
+
+    def test_06_kabsch(self):
+        """Eq. (8). Known rotation with translation fits exactly, stretch leaves a residual."""
+        coords = self.mesh.coords
+        target = (
+            coords[:, [1, 0, 2]] * torch.tensor([1.0, -1.0, 1.0])
+            + torch.tensor([1.0, 2.0, -4.0])
+            - coords
+        )
+        torch.testing.assert_close(fitted(coords, target, self.route), target, rtol=0, atol=1e-6)
+        self.assertGreater(float((fitted(coords, coords, self.route) - coords).norm()), 0.1)
+
+    def test_07_rotation(self):
+        """Eq. (3). Independent heads, bounded unit response, identity and constant smoothing."""
+        self.assertIsNot(self.model.decoder.part_motion, self.model.decoder.patch_motion)
+        radii = torch.tensor([10.0, 1000.0])
+        arms = torch.tensor([[10.0, 0.0, 0.0], [1000.0, 0.0, 0.0]])
+        logits = torch.tensor([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]])
+        result = rotate(arms, logits, torch.tensor(0.1), radii, 1.0)
+        torch.testing.assert_close(result[:, 1], torch.tensor([0.1, 0.1]), atol=1e-5, rtol=1e-4)
+        route = self.route
+        count = len(route["patch_part"])
+        part = torch.zeros(len(route["part_centers"]), 6)
+        patch = torch.zeros(count, 6)
+        patch[:, 0] = 1.0
+        rigid, quad = motion(
+            self.mesh.coords, route, part, patch, torch.zeros(count, 30), torch.tensor(1.0), 1.0
+        )
+        torch.testing.assert_close(rigid[:, 0], torch.ones(len(rigid)))
+        self.assertEqual(torch.count_nonzero(quad), 0)
+        same = route["patch_part"][:, None] == route["patch_part"]
+        self.assertFalse(route["smooth"][~same].any())
+
+    def test_08_rope(self):
+        """§3.2. Simultaneous translation preserves attention logits across all three axes."""
+        query, key = torch.randn(2, 3, 5, 32)
+        coords = torch.randn(5, 3)
+        products = []
+        for location in (coords, coords + torch.tensor([3.0, -1.0, 5.0])):
+            products.append(
+                rotary(query, location, [8, 2048]) @ rotary(key, location, [8, 2048]).transpose(-1, -2)
+            )
+        torch.testing.assert_close(*products, atol=1e-5, rtol=1e-5)
+
+    def test_09_connectors(self):
+        """Tables 1–2 and Fig. 19. Supplied vs missing weld fields, member presence and global zero init."""
+        host = features(self.mesh, self.route, self.config)[-1]
+        properties = torch.full((2, 22), float("nan"))
+        properties[0, 8] = 5.0
+        details = dict(properties=properties, kinds=torch.tensor([1, 0]))
+        inputs = connector_inputs(self.mesh, self.route, host, self.config, details)
+        member, attached, descriptor = inputs[:3]
+        self.assertEqual(member.shape, (2, 2, 20))
+        self.assertEqual(descriptor.shape, (2, 44))
+        self.assertAlmostEqual(float(descriptor[0, 8]), 0.5)
+        self.assertEqual(descriptor[:, 30].tolist(), [1.0, 0.0])
+        attached[0, 1] = False
+        condition = torch.zeros(48)
+        connector = self.model.backbone.connector
+        original = connector(inputs, condition)[0]
+        member[0, 1] = 1e6
+        torch.testing.assert_close(connector(inputs, condition)[0], original)
+        for exchange in self.model.backbone.exchanges:
+            self.assertFalse(exchange.global_read.output.weight.any())
+            self.assertFalse(exchange.global_write.output.weight.any())
+
+    def test_10_nearest(self):
+        """Fig. 19c. A long connector is read near its endpoint, outside 30 mm there is no update."""
+        centers = np.array([[0.0, 0.0, 0.0], [200.0, 0.0, 0.0]])
+        members = np.arange(6).reshape(3, 2)
+        positions = np.array([[x, 0.0, 0.0] for x in (1, 100, 2, 4, 6, 7)])
+        _, nearest, present = connector_map(
+            centers, positions, members, np.arange(6), np.zeros(6, int), 1, self.config
+        )
+        self.assertEqual(nearest[0].tolist(), [0, 1])
+        self.assertFalse(present[1].any())
+        elements = torch.randn(2, 17)
+        route = dict(present=torch.tensor(present), nearest=torch.tensor(nearest))
+        read = self.model.decoder.nearby(elements, torch.randn(3, 48), route)
+        torch.testing.assert_close(elements[1], read[1])
+        self.assertFalse(torch.equal(elements[0], read[0]))
+
+    def test_11_incidence(self):
+        """§3.2. Incident element mean plus a node's own feature projection."""
+        node = features(self.mesh, self.route, self.config)[1]
+        elements = torch.randn(len(self.mesh.shells), 17)
+        decoded = self.model.decoder.node_features(elements, self.mesh.shells, node)
+        torch.testing.assert_close(
+            decoded[1], elements[:2].mean(0) + self.model.decoder.node_input(node)[1]
+        )
+
+    def test_12_augmentation(self):
+        """Table 6. Seeded mirror and yaw act on both geometry and vector labels."""
+        self.sample.targets["displacement"][1] = torch.tensor([1.0, 2.0, 3.0])
+        augmented, rotation = augment(self.sample, random.Random(4), "E03", self.config)
+        self.assertLess(torch.linalg.det(rotation), 0.0)
+        self.assertGreater(abs(rotation[0, 1]), 0.0)
+        self.assertLess(abs(rotation[0, 1]), 0.035)
+        torch.testing.assert_close(augmented.mesh.coords @ rotation, self.mesh.coords)
+        torch.testing.assert_close(
+            augmented.targets["displacement"] @ rotation, self.sample.targets["displacement"]
+        )
+        self.assertEqual(augmented.mesh.shells[0].tolist(), [0, 4, 5, 1])
+
+    def test_13_optimizer(self):
+        """Table 6. Optimizer disjointness, real Muon+AdamW step, WSD endpoints and ablation switch."""
+        partitions = groups(self.model)
+        self.assertEqual(sum(map(len, partitions)), len(set(self.model.parameters())))
+        self.assertTrue(all(len(group) > 0 for group in partitions))
+        optimizers = make_optim(self.model, self.config)
+        self.assertEqual(len(optimizers), 2)
+        for step, value in ((1, 0.01), (30, 1.0), (800, 1.0), (1600, 0.1)):
+            self.assertAlmostEqual(multiplier(step, 1600, self.config), value)
+        previous = self.model.backbone.trunk[0].attention.query.weight.detach().clone()
+        report = step_batch(
+            self.model,
+            optimizers,
+            [(self.sample, self.route, None)],
+            self.stats,
+            self.config["loss"],
+            1,
+            1600,
+        )
+        self.assertTrue(np.isfinite(report["preclip_norm"]))
+        self.assertFalse(torch.equal(previous, self.model.backbone.trunk[0].attention.query.weight))
+        self.config["optimizer"]["matrix"] = "adamw"
+        self.assertEqual(len(make_optim(self.model, self.config)), 1)
+
+    def test_14_transfer(self):
+        """Transfer experiment. Strict restore of only the backbone and retention of the fresh heads."""
+        other = Armadillo(self.config)
+        original = {k: v.clone() for k, v in other.decoder.state_dict().items()}
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "backbone.pt"
+            self.model.save_transfer(path)
+            other.load_backbone(path, freeze=True)
+        torch.testing.assert_close(other.backbone.state_dict(), self.model.backbone.state_dict())
+        torch.testing.assert_close(other.decoder.state_dict(), original)
+        self.assertFalse(any(p.requires_grad for p in other.backbone.parameters()))
+        self.assertTrue(all(p.requires_grad for p in other.decoder.parameters()))
+
+    def test_15_mask_and_gradients(self):
+        """Eq. (3), Eq. (7), Appendix B. Rigid removal and gradients through every readout."""
+        compact = deformable_route(self.mesh, self.route, self.config)
+        self.assertEqual(len(compact["part_centers"]), 2)
+        self.assertEqual(body(self.mesh, self.config).sum(), 20)
+        self.assertEqual(valid_shells(self.mesh, None, self.config).sum(), 10)
+        result = self.model(self.sample, self.stats, self.route)
+        self.assertEqual(result["displacement"].shape, (24, 3))
+        self.assertEqual(result["von_mises"].shape, (11,))
+        torch.testing.assert_close(
+            result["displacement"], result["rigid"] + result["u_quad"] + 0.1 * result["h"]
+        )
+        value, _ = losses(self.sample, result, self.stats, self.route)
+        value.backward()
+        for layer in [
+            self.model.decoder.node_input,
+            self.model.decoder.unpack,
+            self.model.decoder.part_motion,
+            self.model.decoder.patch_motion,
+            self.model.backbone.feedback[0],
+            self.model.decoder.nearby.output,
+            self.model.backbone.exchanges[1].local_read.output,
+        ]:
+            self.assertTrue(layer.weight.grad.isfinite().all() and layer.weight.grad.abs().sum() > 0)
+
+    def test_16_hold(self):
+        """Table 6 diagnostic guard. Reject independent cases for fitting or selection."""
+
+        class Independent:
+            """Appendix D. No data are accessed."""
+
+            split = "test"
+
+        with self.assertRaises(ValueError):
+            Norm.fit(Independent(), self.config)
+        with self.assertRaises(ValueError):
+            validate({}, Independent(), self.stats, None)
+        with self.assertRaises(RuntimeError):
+            check_release({"hold": True})
+
+
+if __name__ == "__main__":
+    unittest.main()
