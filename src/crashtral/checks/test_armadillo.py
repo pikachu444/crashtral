@@ -8,18 +8,18 @@ from dataclasses import replace
 import numpy as np
 import torch
 from scipy.sparse.csgraph import connected_components
-from crashbench.data.schema import Mesh, Sample, PARAM_DIM
-from armadillo.config import load
-from armadillo.geometry import dual, connector_map
-from armadillo.adapter import prepare, features, deformable_route
-from armadillo.fields import Norm, body, valid_shells, augment, regular_frames
-from armadillo.model import Armadillo
-from armadillo.attention import rotary
-from armadillo.decoder import rotate, motion
-from armadillo.connectors import connector_inputs
-from armadillo.objective import losses, fitted, unique_pairs
-from armadillo.optim import groups, make_optim, multiplier
-from armadillo.trial import check_release, validate, step_batch
+from crashtral.schema import Mesh, Sample, PARAM_DIM
+from crashtral.armadillo.config import load
+from crashtral.armadillo.geometry import dual, connector_map
+from crashtral.armadillo.adapter import prepare, features, deformable_route
+from crashtral.armadillo.fields import Norm, body, valid_shells, augment, regular_frames
+from crashtral.armadillo.model import Armadillo
+from crashtral.armadillo.attention import rotary
+from crashtral.armadillo.decoder import rotate, motion
+from crashtral.armadillo.connectors import connector_inputs
+from crashtral.armadillo.objective import losses, fitted, unique_pairs
+from crashtral.armadillo.optim import groups, make_optim, multiplier
+from crashtral.armadillo.trial import check_release, validate, step_batch
 
 torch.set_num_threads(1)
 
@@ -383,7 +383,7 @@ class Verification(unittest.TestCase):
 
     def test_17_mixed(self):
         """§3.1 and Table 5. Tri/quad shells, tet/hex solids and padded incidence."""
-        from armadillo.mixed import MixedMesh
+        from crashtral.armadillo.mixed import MixedMesh
 
         mesh = self.mesh
         config = dict(self.config, separate_solid=True)

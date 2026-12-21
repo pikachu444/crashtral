@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "crashtral"
+version = "0.1.0"
+description = "Independent PyTorch implementation of Crashtral Armadillo"
+requires-python = ">=3.10"
+license = {file = "LICENSE"}
+readme = "README.md"
+dependencies = ["torch>=2.9", "numpy>=1.24", "scipy>=1.10"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+crashtral = ["armadillo.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["src/crashtral/checks"]

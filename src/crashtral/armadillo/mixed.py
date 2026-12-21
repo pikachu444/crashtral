@@ -10,7 +10,7 @@ import numpy as np
 from scipy.sparse import csr_matrix
 import torch
 from torch.nn import functional as F
-from crashbench.data.schema import Mesh
+from crashtral.schema import Mesh
 
 
 @dataclass(frozen=True)

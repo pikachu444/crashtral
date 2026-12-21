@@ -4,7 +4,7 @@ import copy
 import json
 from pathlib import Path
 
-DEFAULT = Path(__file__).resolve().parents[2] / "conf/armadillo.json"
+DEFAULT = Path(__file__).resolve().parents[1] / "armadillo.json"
 
 
 def load(preset=None, path=DEFAULT):

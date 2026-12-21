@@ -3,7 +3,7 @@
 import math
 import torch
 from torch.nn import functional as F
-from crashbench.data.schema import PARAM_SCALES
+from crashtral.schema import PARAM_SCALES
 from .objective import mean_index, unique_pairs
 from .fields import valid_elements
 from .geometry import routing
@@ -37,6 +37,8 @@ def conditioning(sample, config):
             raise ValueError("design parameter count")
         indices = list(range(len(config["conditioning"])))
     else:
+        if sample.params.shape != (len(names),):
+            raise ValueError("expected normalized velocity and barrier distance")
         indices = [names.index(name) for name in config["conditioning"]]
     return torch.cat(
         [
